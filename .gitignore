@@ -15,5 +15,9 @@
 #   along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 .vscode/
+GitRefs/
+GitRepositories/
+GitRefs.csv
+GitRepositories.json
 **/*.tgz
 **/*.tgz.sha256
