@@ -1,4 +1,4 @@
-#   Trivy with Databases
+#   PowerShell Scripts
 #   Copyright (c) 2026 Andrea and Eric DELAGE <Contact@by-EAjks.Com>
 #
 #   This program is free software: you can redistribute it and/or modify
@@ -39,21 +39,22 @@
       knowingly exporting LFS pointer files instead of actual content.
 
     CSV columns:
-      Url,Ref,OutputName,Shallow,ExcludeSubmodule
+      GitRepositoryURL,GitRef,OutputName,Shallow,ExcludeSubmodule,Force
 
     Required:
-      Url,Ref
+      GitRepositoryURL,GitRef
 
     Optional:
       OutputName
       Shallow
       ExcludeSubmodule
+      Force (true or false; overrides the command-line -Force setting)
 
     Requires Git 2.30+.
 
     Supports Windows PowerShell 5.1 and PowerShell 7+.
 
-.PARAMETER RepositoryUrl
+.PARAMETER GitRepositoryURL
     Repository URL or local filesystem path.
 
 .PARAMETER Ref
@@ -87,7 +88,7 @@
     Display help.
 
 .EXAMPLE
-    .\Export-GitSource.ps1 -RepositoryUrl https://github.com/org/app.git -Ref v1.0.0
+    .\Export-GitSource.ps1 -GitRepositoryURL https://github.com/org/app.git -Ref v1.0.0
 
 .EXAMPLE
     .\Export-GitSource.ps1 -ListFile .\sources.csv -OutputDirectory D:\drops
@@ -96,15 +97,22 @@
     .\Export-GitSource.ps1 git@host:org/app.git main -Shallow
 #>
 
-[CmdletBinding(DefaultParameterSetName = 'Single')]
+[CmdletBinding(
+    DefaultParameterSetName = 'Single',
+    SupportsShouldProcess = $true,
+    ConfirmImpact = 'Medium'
+)]
 param(
     [Parameter(ParameterSetName = 'Single', Position = 0)]
-    [string]$RepositoryUrl,
+    [ValidateNotNullOrEmpty()]
+    [string]$GitRepositoryURL,
 
     [Parameter(ParameterSetName = 'Single', Position = 1)]
+    [ValidateNotNullOrEmpty()]
     [string]$Ref,
 
     [Parameter(ParameterSetName = 'Single', Position = 2)]
+    [ValidateNotNullOrEmpty()]
     [string]$OutputPath,
 
     [Parameter(ParameterSetName = 'List', Mandatory = $true)]
@@ -232,6 +240,43 @@ function Get-RepositoryName {
     }
 
     return $name
+}
+
+
+function Get-RepositoryOutputName {
+    param([string]$Url)
+
+    $hostName = ''
+    $path = ''
+
+    if ($Url -match '^[a-zA-Z][a-zA-Z0-9+.-]*://') {
+        $uri = New-Object Uri($Url)
+        $hostName = $uri.Host
+        $path = $uri.AbsolutePath
+    }
+    elseif ($Url -match '^[^/\\:]+@(?<host>[^:]+):(?<path>.+)$') {
+        $hostName = $Matches.host
+        $path = $Matches.path
+    }
+    else {
+        return (Get-RepositoryName $Url)
+    }
+
+    $path = $path.Trim('/', '\') -replace '\.git$', ''
+    $parts = @($hostName) + @(
+        $path -split '[/\\]' |
+        Where-Object { $_ }
+    )
+    $name = (
+        $parts |
+        ForEach-Object { $_ -replace '[^\w.-]', '_' }
+    ) -join '+'
+
+    if (-not $name) {
+        throw "Invalid repository URL '$Url'."
+    }
+
+    return $name.ToLowerInvariant()
 }
 
 
@@ -763,12 +808,14 @@ function Write-CombinedArchive {
 # ============================================================
 
 function Export-Repository {
+    [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
     param(
         [string]$RepositoryUrl,
         [string]$Ref,
         [string]$OutputPath,
         [string[]]$Excluded = @(),
-        [bool]$UseShallow = $false
+        [bool]$UseShallow = $false,
+        [switch]$Force
     )
 
     if (-not $RepositoryUrl -or -not $Ref) {
@@ -786,7 +833,8 @@ function Export-Repository {
     $rootName = "$repoName-$safeRef"
 
     if (-not $OutputPath) {
-        $OutputPath = "$rootName.tar.gz"
+        $outputName = Get-RepositoryOutputName $RepositoryUrl
+        $OutputPath = "$($outputName)_$safeRef.tar.gz"
     }
 
     $OutputPath = Resolve-OutputPath $OutputPath
@@ -797,6 +845,13 @@ function Export-Repository {
 
     if ((Test-Path -LiteralPath $OutputPath) -and -not $Force) {
         throw "Output already exists: $OutputPath"
+    }
+
+    if (-not $PSCmdlet.ShouldProcess(
+        $OutputPath,
+        "Export '$Ref' from $(Hide-Credential $RepositoryUrl)"
+    )) {
+        return
     }
 
     $compress = $OutputPath -match '\.(tar\.gz|tgz)$'
@@ -981,21 +1036,39 @@ function Export-Repository {
     }
     finally {
         if (Test-Path -LiteralPath $partial) {
-            Remove-Item `
-                -LiteralPath $partial `
-                -Force `
-                -ErrorAction SilentlyContinue
+            try {
+                Remove-Item `
+                    -LiteralPath $partial `
+                    -Force `
+                    -ErrorAction Stop
+            }
+            catch {
+                Write-Warning (
+                    "Could not remove partial archive '{0}': {1}" -f
+                    $partial,
+                    $_.Exception.Message
+                )
+            }
         }
 
         if ($KeepWorkDir) {
             Write-Host "Workspace retained: $workDir"
         }
         else {
-            Remove-Item `
-                -LiteralPath $workDir `
-                -Recurse `
-                -Force `
-                -ErrorAction SilentlyContinue
+            try {
+                Remove-Item `
+                    -LiteralPath $workDir `
+                    -Recurse `
+                    -Force `
+                    -ErrorAction Stop
+            }
+            catch {
+                Write-Warning (
+                    "Could not remove temporary workspace '{0}': {1}" -f
+                    $workDir,
+                    $_.Exception.Message
+                )
+            }
         }
     }
 }
@@ -1021,41 +1094,58 @@ function Export-List {
         throw "No entries found in '$ListFile'."
     }
 
-    foreach ($column in @('Url', 'Ref')) {
+    foreach ($column in @('GitRepositoryURL', 'GitRef')) {
         if (-not $rows[0].PSObject.Properties[$column]) {
             throw "CSV is missing required column '$column'."
         }
     }
 
+    $hasForceColumn = $null -ne $rows[0].PSObject.Properties['Force']
     $directory = Resolve-OutputPath $OutputDirectory
-
-    [void][IO.Directory]::CreateDirectory($directory)
 
     $claimed = @{}
 
     foreach ($row in $rows) {
-        $url = Get-Field $row 'Url'
-        $tag = Get-Field $row 'Ref'
+        $url = Get-Field $row 'GitRepositoryURL'
+        $ref = Get-Field $row 'GitRef'
 
         $result = [pscustomobject]@{
             Status  = ''
             Url     = Hide-Credential $url
-            Ref     = $tag
+            Ref     = $ref
             Output  = ''
             Message = ''
         }
 
         try {
-            if (-not $url -or -not $tag) {
-                throw 'Url and Ref are required.'
+            if (-not $url -or -not $ref) {
+                throw 'GitRepositoryURL and GitRef are required.'
+            }
+
+            $rowForce = [bool]$Force
+
+            if ($hasForceColumn) {
+                $forceValue = (Get-Field $row 'Force').ToLowerInvariant()
+
+                switch ($forceValue) {
+                    'true'  { $rowForce = $true }
+                    'false' { $rowForce = $false }
+
+                    default {
+                        throw (
+                            "Invalid Force value '$forceValue'. " +
+                            "Expected 'true' or 'false'."
+                        )
+                    }
+                }
             }
 
             $name = Get-Field $row 'OutputName'
 
             if (-not $name) {
-                $name = "{0}-{1}.tgz" -f `
-                    (Get-RepositoryName $url),
-                    (Get-SafeRefName $tag)
+                $name = "{0}--{1}.tgz" -f `
+                    (Get-RepositoryOutputName $url),
+                    (Get-SafeRefName $ref)
             }
 
             if (
@@ -1083,7 +1173,7 @@ function Export-List {
 
             if (
                 (Test-Path -LiteralPath $result.Output) -and
-                -not $Force
+                -not $rowForce
             ) {
                 $result.Status = 'Skipped'
                 $result.Message = 'Output already exists.'
@@ -1105,14 +1195,21 @@ function Export-List {
                     -Value (Get-Field $row 'Shallow') `
                     -Default ([bool]$Shallow)
 
-                $null = Export-Repository `
+                $exportResult = Export-Repository `
                     -RepositoryUrl $url `
-                    -Ref $tag `
+                    -Ref $ref `
                     -OutputPath $result.Output `
                     -Excluded $excluded `
-                    -UseShallow $rowShallow
+                    -UseShallow $rowShallow `
+                    -Force:$rowForce
 
-                $result.Status = 'Exported'
+                if ($null -eq $exportResult) {
+                    $result.Status = 'Skipped'
+                    $result.Message = 'Operation was not approved.'
+                }
+                else {
+                    $result.Status = 'Exported'
+                }
             }
         }
         catch {
@@ -1122,7 +1219,7 @@ function Export-List {
             Write-Warning (
                 "{0} [{1}]: {2}" -f
                 $result.Url,
-                $tag,
+                $ref,
                 $result.Message
             )
         }
@@ -1140,7 +1237,7 @@ if (
     $Help -or
     (
         $PSCmdlet.ParameterSetName -eq 'Single' -and
-        -not $RepositoryUrl
+        -not $GitRepositoryURL
     )
 ) {
     Get-Help $PSCommandPath -Detailed |
@@ -1178,9 +1275,10 @@ else {
     }
 
     Export-Repository `
-        -RepositoryUrl $RepositoryUrl `
+        -RepositoryUrl $GitRepositoryURL `
         -Ref $Ref `
         -OutputPath $OutputPath `
         -Excluded $ExcludeSubmodule `
-        -UseShallow ([bool]$Shallow)
+        -UseShallow ([bool]$Shallow) `
+        -Force:$Force
 }
